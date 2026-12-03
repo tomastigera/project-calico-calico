@@ -96,15 +96,24 @@ EOF
     # One job per line: an id, then ut-bpf-kernels' make variables.  -o: the
     # prerequisites come built in the working copy, and make would otherwise
     # recompile the phony test binaries on every VM.  REPO_ROOT: the working
-    # copy has no .git for make to find it from.
+    # copy has no .git for make to find it from.  A value may be a test regex,
+    # so it is single-quoted for the VM's shell; a quote or backslash would
+    # break that or the JSON, and make would expand a $.
+    var_re='^[A-Za-z0-9_]+=[^'"'"'"\\$`]*$'
     while read -r id args; do
       [ -n "$id" ] || continue
-      if ! [[ "$id $args" =~ ^[A-Za-z0-9._-]+(\ +[A-Za-z0-9_]+=[A-Za-z0-9.,_=-]*)*\ *$ ]]; then
-        echo "run-vm-runner: BPF_KERNEL_JOBS line is not 'id VAR=value...': $id $args" >&2
+      read -ra vars <<<"$args"
+      cmd="make -C $calico_dir/felix -o ut-bpf-prereqs ut-bpf-kernels REPO_ROOT=\$HOME/$calico_dir"
+      ok=true
+      [[ "$id" =~ ^[A-Za-z0-9._-]+$ ]] || ok=false
+      for a in "${vars[@]}"; do
+        [[ "$a" =~ $var_re ]] || ok=false
+        cmd+=" '$a'"
+      done
+      if [ "$ok" != true ]; then
+        echo "run-vm-runner: BPF_KERNEL_JOBS line is not 'id VAR=value...' without quotes, backslashes or \$: $id $args" >&2
         exit 2
       fi
-      cmd="make -C $calico_dir/felix -o ut-bpf-prereqs ut-bpf-kernels REPO_ROOT=\$HOME/$calico_dir"
-      for a in $args; do cmd+=" $a"; done
       kernel_jobs+=("{\"id\": \"$id\", \"timeoutMinutes\": $timeout, \"command\": [\"bash\", \"-c\", \"$cmd\"], \"outputs\": [\"$calico_dir/felix/report/kernels\"]}")
       all_batches+=("$id")
     done <<<"${BPF_KERNEL_JOBS:-}"

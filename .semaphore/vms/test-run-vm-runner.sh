@@ -158,17 +158,18 @@ check "a lane without a pool size fails" [ "$rc" != 0 ]
 check "felix VMs get the default service account" lacks "--service-account" "$work/pass/log"
 check "felix VMs run no KVM guests" lacks "--nested-virtualization" "$work/pass/log"
 
-kernel_jobs=$'load SUITE=load PARALLEL=4\nfull-6.12 SUITE=full KERNELS=6.12'
+kernel_jobs=$'load SUITE=load PARALLEL=4\nfull-6.12 SUITE=full KERNELS=6.12\nfull-c SUITE=full FOCUS=^([^T]|Test[^A-N])'
 run_lane kernels COMPONENT=bpf-kernels BATCH_MEMO_LANE= BATCH_MEMO_PREFIX= VM_POOL_SIZE=2 \
   VM_NO_CREDENTIALS=false VM_NESTED_VIRTUALIZATION=false BPF_KERNEL_JOBS="$kernel_jobs"
 check "bpf-kernels runs" [ "$rc" = 0 ]
 check "bpf-kernels VMs host KVM guests" has "--nested-virtualization\( \|$\)" "$log"
 check "bpf-kernels VMs hold no credentials" has "--service-account=\( \|$\)" "$log"
 check "bpf-kernels VMs are cleaned between jobs" has "clean-fv-vm" "$log"
-check "bpf-kernels: a job per line" [ "$(grep -o '"id"' "$log.jobs" | wc -l)" = 2 ]
+check "bpf-kernels: a job per line" [ "$(grep -o '"id"' "$log.jobs" | wc -l)" = 3 ]
 check "bpf-kernels: the load job's make" \
-  has '"bash", "-c", "make -C calico/felix -o ut-bpf-prereqs ut-bpf-kernels REPO_ROOT=$HOME/calico SUITE=load PARALLEL=4"' "$log.jobs"
-check "bpf-kernels: the full job's make" has 'ut-bpf-kernels REPO_ROOT=$HOME/calico SUITE=full KERNELS=6.12"' "$log.jobs"
+  has "\"bash\", \"-c\", \"make -C calico/felix -o ut-bpf-prereqs ut-bpf-kernels REPO_ROOT=\$HOME/calico 'SUITE=load' 'PARALLEL=4'\"" "$log.jobs"
+check "bpf-kernels: the full job's make" has "REPO_ROOT=\$HOME/calico 'SUITE=full' 'KERNELS=6.12'\"" "$log.jobs"
+check "bpf-kernels: a FOCUS regex reaches make whole" has "'SUITE=full' 'FOCUS=^(\[^T\]|Test\[^A-N\])'\"" "$log.jobs"
 check "bpf-kernels: the kernel reports come back" has '"outputs": \["calico/felix/report/kernels"\]' "$log.jobs"
 check "bpf-kernels writes no memo line" lacks "FV-MEMO" "$out"
 
@@ -186,10 +187,16 @@ run_lane fitkernels COMPONENT=bpf-kernels BATCH_MEMO_LANE= BATCH_MEMO_PREFIX= VM
   BPF_KERNEL_JOBS="$kernel_jobs" BPF_KERNEL_JOB_TIMEOUT_MINUTES=40 FV_STEP_TIMEOUT_MINUTES=75
 check "bpf-kernels whose jobs fit with room to rerun runs" [ "$rc" = 0 ]
 
-run_lane badkernels COMPONENT=bpf-kernels BATCH_MEMO_LANE= BATCH_MEMO_PREFIX= VM_POOL_SIZE=2 \
-  BPF_KERNEL_JOBS='load SUITE="load"'
-check "bpf-kernels rejects a job it can't quote" [ "$rc" != 0 ]
-check "bpf-kernels runs nothing on a bad job" lacks "^run " "$log"
+# Quotes and backslashes would break the JSON or the shell quoting; make
+# would expand a $.
+n=0
+for bad in 'SUITE="load"' "SUITE='load'" 'FOCUS=a\b' 'FOCUS=Test$' 'FOCUS=`id`' 'SUITE'; do
+  n=$((n + 1))
+  run_lane "badkernels$n" COMPONENT=bpf-kernels BATCH_MEMO_LANE= BATCH_MEMO_PREFIX= VM_POOL_SIZE=2 \
+    BPF_KERNEL_JOBS="load $bad"
+  check "bpf-kernels rejects $bad" [ "$rc" != 0 ]
+  check "bpf-kernels runs nothing for $bad" lacks "^run " "$log"
+done
 
 if [ "$fails" -gt 0 ]; then
   echo "$fails check(s) failed"

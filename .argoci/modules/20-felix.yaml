@@ -395,7 +395,7 @@ steps:
     depends: [felix-bpf-kernels-build, build-vm-runner]
     changes: *bpf-kernels-changes
     # Above FV_STEP_TIMEOUT_MINUTES, which counts from vm-runner's start.
-    timeout: 1h30m
+    timeout: 1h
     requests: {cpu: 1000m, memory: 2Gi}
     secretBundles:
       - name: google-service-account-for-gce
@@ -407,14 +407,30 @@ steps:
         value: bpf-kernels
       # One job per line: an id, then ut-bpf-kernels' make variables.  A load
       # suite VM takes 2G, a full one 3G; PARALLEL is sized to the host.
+      #
+      # The full suite is split by test name into small jobs the pool works
+      # through as VMs free up, longest first.  The last pattern is the
+      # complement of the others, so a new test can't fall between them.
+      #
+      # Each job boots a fresh guest, and the QoS spurious-RST test needs two
+      # minutes of guest uptime; its group runs the slow policy and
+      # precompilation tests first, which usually covers that.
       - name: BPF_KERNEL_JOBS
         value: |
-          load SUITE=load PARALLEL=4
-          full-6.12 SUITE=full KERNELS=6.12
+          full-6.12-epq SUITE=full KERNELS=6.12 DEADLINE=8m FOCUS=^Test[EPQ]
+          full-6.12-c SUITE=full KERNELS=6.12 DEADLINE=8m FOCUS=^TestC
+          load SUITE=load PARALLEL=4 DEADLINE=8m
+          full-6.12-n SUITE=full KERNELS=6.12 DEADLINE=8m FOCUS=^TestN
+          full-6.12-fi SUITE=full KERNELS=6.12 DEADLINE=8m FOCUS=^Test[F-I]
+          full-6.12-jm SUITE=full KERNELS=6.12 DEADLINE=8m FOCUS=^Test[J-M]
+          full-6.12-abd SUITE=full KERNELS=6.12 DEADLINE=8m FOCUS=^Test[ABD]
+          full-6.12-rs SUITE=full KERNELS=6.12 DEADLINE=8m FOCUS=^Test[RS]
+          full-6.12-tv SUITE=full KERNELS=6.12 DEADLINE=8m FOCUS=^Test[T-V]
+          full-6.12-rest SUITE=full KERNELS=6.12 DEADLINE=8m FOCUS=^([^T]|T[^e]|Te[^s]|Tes[^t]|Test[^A-NP-V])
       - name: BPF_KERNEL_JOB_TIMEOUT_MINUTES
-        value: "40"
+        value: "12"
       - name: VM_POOL_SIZE
-        value: "2"
+        value: "4"
       - name: VM_PROVISIONING_MODEL
         value: SPOT
       # GCE nests virtualization on Intel only.
@@ -426,9 +442,9 @@ steps:
       - name: VM_DISK_SIZE
         value: 60GB
       # A job starts only while its timeout, plus 5 minutes to collect it, fits
-      # before this less 15 minutes; 75 leaves a preempted job room to rerun.
+      # before this less 15 minutes; 55 leaves a preempted job room to rerun.
       - name: FV_STEP_TIMEOUT_MINUTES
-        value: "75"
+        value: "55"
     commands: |
       source .argoci/scripts/vm-fleet-setup.sh
       export REGION="${ARGOCI_GCP_REGION}" CI_GROUP_LABEL=felix-bpf-kernels CI_JOB_LABEL=bpf-kernels
