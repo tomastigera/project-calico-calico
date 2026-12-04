@@ -58,6 +58,7 @@ STUB
 cat >"$work/bin/vm-runner" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$STUB_LOG"
+echo "env CLEAN_PROBE_IMAGE=${CLEAN_PROBE_IMAGE:-}" >>"$STUB_LOG"
 cmd="$1"
 shift
 declare -A f
@@ -131,6 +132,7 @@ check "a passing lane exits 0" [ "$rc" = 0 ]
 check "the prefix loses its dash" has "--prefix sem-calico-abc-ipt " "$log"
 check "the pool and its on-demand cap" has "--vms 12 --ondemand-cap 6 " "$log"
 check "felix VMs are cleaned between jobs" has "clean-fv-vm" "$log"
+check "felix VMs are probed with felix-test" has "^env CLEAN_PROBE_IMAGE=$" "$log"
 check "felix VMs are snapshotted after a failure" has "--snapshot .*snapshot-test-vm" "$log"
 check "a deadline is passed" has "--deadline 20" "$log"
 check "STANDARD skips the capacity scores" lacks "--capacity-scores" "$log"
@@ -181,6 +183,7 @@ check "bpf-kernels runs" [ "$rc" = 0 ]
 check "bpf-kernels VMs host KVM guests" has "--nested-virtualization\( \|$\)" "$log"
 check "bpf-kernels VMs hold no credentials" has "--service-account=\( \|$\)" "$log"
 check "bpf-kernels VMs are cleaned between jobs" has "clean-fv-vm" "$log"
+check "bpf-kernels VMs are probed with the image their jobs run" has "^env CLEAN_PROBE_IMAGE=calico/go-build$" "$log"
 check "bpf-kernels: a job per line" [ "$(grep -o '"id"' "$log.jobs" | wc -l)" = 3 ]
 check "bpf-kernels: the load job's make" \
   has "\"bash\", \"-c\", \"make -C calico/felix -o ut-bpf-prereqs ut-bpf-kernels REPO_ROOT=\$HOME/calico 'SUITE=load' 'PARALLEL=4'\"" "$log.jobs"
