@@ -198,6 +198,9 @@ for bad in 'SUITE="load"' "SUITE='load'" 'FOCUS=a\b' 'FOCUS=Test$' 'FOCUS=`id`' 
   check "bpf-kernels rejects $bad" [ "$rc" != 0 ]
   check "bpf-kernels runs nothing for $bad" lacks "^run " "$log"
 done
+long_branch="Feature/$(printf 'x%.0s' $(seq 1 80))-"
+run_lane longbranch SEMAPHORE_GIT_BRANCH="$long_branch"
+check "a long branch's label fits GCE's 63 characters" grep -Eq -- "ci-branch=feature-x{55}(,| )" "$log"
 
 if [ "$fails" -gt 0 ]; then
   echo "$fails check(s) failed"
