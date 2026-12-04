@@ -46,6 +46,7 @@ esac
 STUB
 cat >"$work/bin/gcloud" <<'STUB'
 #!/usr/bin/env bash
+echo "gcloud $*" >>"$STUB_LOG"
 exit 1
 STUB
 # Cached batches come from STUB_CACHED; run reports every job it is given,
@@ -91,6 +92,7 @@ case "$cmd" in
       until $stopped; do sleep 0.1; done
       sleep 0.5
     fi
+    [ -n "${STUB_FAILED_LOG:-}" ] && echo failed >"${f[--artifacts]}/test-002-FAILED.log"
     for id in $(grep -o '"id": *"[^"]*"' "${f[--jobs]}" | sed 's/.*"\([^"]*\)"$/\1/'); do
       report "$id"
       [ -n "${STUB_SYNTHETIC:-}" ] && echo "<testsuite/>" >"${f[--artifacts]}/$id/report/felix_fv_vm-runner_log-verdict_$id.xml"
@@ -206,6 +208,9 @@ for bad in 'SUITE="load"' "SUITE='load'" 'FOCUS=a\b' 'FOCUS=Test$' 'FOCUS=`id`' 
   check "bpf-kernels rejects $bad" [ "$rc" != 0 ]
   check "bpf-kernels runs nothing for $bad" lacks "^run " "$log"
 done
+run_lane failedlog STUB_RC=1 STUB_FAILED_LOG=1 GCS_WORKFLOW_DIR=gs://bucket/wf
+check "a failed batch's log goes to GCS" has "gcloud storage cp .*/test-002-FAILED.log gs://bucket/wf/felix/failed-fv-logs/" "$log"
+
 long_branch="Feature/$(printf 'x%.0s' $(seq 1 80))-"
 run_lane longbranch SEMAPHORE_GIT_BRANCH="$long_branch"
 check "a long branch's label fits GCE's 63 characters" grep -Eq -- "ci-branch=feature-x{55}(,| )" "$log"
