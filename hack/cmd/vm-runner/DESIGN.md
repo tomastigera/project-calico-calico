@@ -26,6 +26,10 @@ a drop-in for the bash fleet `run-tests-on-vms`; a lane picks it with
   Every blocking call (SSH, polls, creates) lives in one of those
   goroutines, never in the scheduler.
 - **A job is queue data, not a thread**: it can move between VMs on requeue.
+- **The Orchestrator picks each VM's job; the VMManager only sizes the
+  pool.** Jobs take idle VMs in queue order. A job short of room may give up
+  an idle VM it can't use; only the first such job in a step may give up one
+  a job behind it fits.
 - **A running job's log is streamed over one open SSH session**, as well as
   polled: a VM that wedges seconds after its tests end (common for the BPF
   UTs) still delivers its summary line that way, which no new connection
@@ -71,8 +75,8 @@ a drop-in for the bash fleet `run-tests-on-vms`; a lane picks it with
   `publish-reports`, fv-tests-guru and log mining read them by name. A job
   with no real report gets a synthetic `<prefix>vm-runner_<outcome>_<NNN>.xml`, and
   its presence keeps the lane's pass out of the batch memo.
-- **CI-agnostic.** It reads no Argo- or Semaphore-specific state, so it runs
-  under either.
+- **CI-agnostic.** It runs under Argo, Semaphore or neither. The CI state it
+  reads only names things: the `--run-id` default and the batch memo's source.
 
 ## Boundaries
 

@@ -201,6 +201,8 @@ func TestLateRejectedCreateIsRetried(t *testing.T) {
 
 func TestSpecialJobIsNotStarvedAtTheCap(t *testing.T) {
 	h := newHarness(t, 2)
+	// No headroom over the pool, which would hide the wait.
+	h.cfg.TotalCap = 2
 	var failed atomic.Bool
 	h.hooks.SetupFail = func(vm cloud.VM) bool {
 		return vm.Type == "c4d-standard-4" && failed.CompareAndSwap(false, true)
@@ -259,7 +261,8 @@ func TestSetupThatAlwaysFailsGivesUp(t *testing.T) {
 	h.hooks.SetupFail = func(cloud.VM) bool { return true }
 	start := time.Now()
 	for _, r := range h.run(fvJobs(3)) {
-		if r.Outcome != job.OutcomeNotRun || !strings.Contains(r.Reason, "setups all failed") {
+		// A broken setup script must not read as a capacity shortage.
+		if r.Outcome != job.OutcomeNotRun || !strings.HasPrefix(r.Reason, job.ReasonSetupsFailed) {
 			t.Errorf("job %s: %s (%s)", r.ID, r.Outcome, r.Reason)
 		}
 	}
@@ -343,5 +346,35 @@ func TestPreemptionCheckOutageIsBounded(t *testing.T) {
 	// Each lookup waits a check interval, so nested retries stall the job for minutes.
 	if n := h.cloud.PreemptCalls - before; n > 3 {
 		t.Errorf("%d lookups for one lost VM during an outage; want at most 3", n)
+	}
+}
+
+// At the cap, every VM a plain batch frees would go to the next plain batch
+// unless the job at the head can give it up.
+func TestStarvedHeadJobIsNotQueuedBehindPlainJobs(t *testing.T) {
+	h := newHarness(t, 2)
+	// No headroom over the pool, which would hide the wait.
+	h.cfg.TotalCap = 2
+	h.results.Plan = func(cloud.VM, job.Run) testfakes.Job {
+		j := testfakes.PassJob()
+		j.Polls = 100
+		return j
+	}
+	ut := job.Job{ID: "ut", Command: []string{"make", "ut"}, TimeoutMinutes: 55, MachineTypes: []string{"c4d-standard-4"}}
+	fv := fvJobs(12)
+	jobs := append(append(fv[:2:2], ut), fv[2:]...)
+	recs := byID(h.run(jobs))
+	ut0 := recs["ut"]
+	if ut0.Outcome != job.OutcomePass || len(ut0.Attempts) == 0 {
+		t.Fatalf("ut %s after %d attempts, want pass", ut0.Outcome, len(ut0.Attempts))
+	}
+	later := 0
+	for id, r := range recs {
+		if id != "ut" && r.Attempts[0].Start.After(ut0.Attempts[0].Start) {
+			later++
+		}
+	}
+	if later == 0 {
+		t.Error("ut started after every FV batch: it waited for the queue to drain")
 	}
 }

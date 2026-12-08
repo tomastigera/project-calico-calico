@@ -86,7 +86,7 @@ func felixJobsCmd(args []string) error {
 
 	var cached []string
 	if *memoPrefix != "" {
-		jobs, cached = skipCached(jobs, *artifacts, artifactCache{})
+		jobs, cached = skipCached(jobs, *artifacts, artifactCache{deadline: time.Now().Add(15 * time.Minute)})
 		fmt.Printf("Batch memo: %d of %d jobs already passed (%s); running %d.\n",
 			len(cached), len(cached)+len(jobs), orNone(cached), len(jobs))
 	}
@@ -280,17 +280,33 @@ func restoreJob(cache cacheCLI, key, dir, id string) error {
 	return os.Rename(filepath.Join(tmp, id), filepath.Join(dir, id))
 }
 
-type artifactCache struct{}
-
-func (artifactCache) HasKey(key string) bool {
-	return remote.ArtifactCommand(context.Background(), "cache", "has_key", key).Run() == nil
+// artifactCache's calls run before the lane has a deadline, so a hung CLI
+// would stall it until the step timeout; deadline, when set, bounds them all
+// together, and a lookup cut short is a miss.
+type artifactCache struct {
+	deadline time.Time
 }
 
-func (artifactCache) Restore(key, dir string) error {
+func (a artifactCache) ctx() (context.Context, context.CancelFunc) {
+	if a.deadline.IsZero() {
+		return context.WithCancel(context.Background())
+	}
+	return context.WithDeadline(context.Background(), a.deadline)
+}
+
+func (a artifactCache) HasKey(key string) bool {
+	ctx, cancel := a.ctx()
+	defer cancel()
+	return remote.ArtifactCommand(ctx, "cache", "has_key", key).Run() == nil
+}
+
+func (a artifactCache) Restore(key, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	c := remote.ArtifactCommand(context.Background(), "cache", "restore", key)
+	ctx, cancel := a.ctx()
+	defer cancel()
+	c := remote.ArtifactCommand(ctx, "cache", "restore", key)
 	c.Dir = dir
 	if out, err := c.CombinedOutput(); err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
@@ -315,7 +331,7 @@ func runCmd(args []string) (int, error) {
 	snapshot := fs.String("snapshot", "", "script run in this pod after a job on a VM fails or times out; its output is saved")
 	regions := fs.String("regions", "", "home region, then fallback regions")
 	odCap := fs.Int("ondemand-cap", 0, "most live on-demand VMs (default: the total cap)")
-	totalCap := fs.Int("total-cap", 0, "most live VMs (default: --vms)")
+	totalCap := fs.Int("total-cap", 0, "most live VMs (default: --vms plus one)")
 	deadline := fs.String("deadline", "", "RFC 3339 time after which no job starts that can't finish")
 	artifacts := fs.String("artifacts", "artifacts", "output directory")
 	labels := fs.String("labels", "", "VM labels, k=v,k=v")

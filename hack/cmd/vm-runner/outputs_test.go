@@ -52,6 +52,37 @@ func TestPreemptedJobIsRequeuedAndPasses(t *testing.T) {
 	}
 }
 
+// Log mining switches on the outcome values the spot-vms header documents.
+func TestPreemptOutcomesAreDocumented(t *testing.T) {
+	header, err := os.ReadFile("../../../.semaphore/vms/spot-vms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(header)
+	doc = doc[strings.Index(doc, "outcome=<")+len("outcome=<"):]
+	doc = doc[:strings.Index(doc, ">")]
+	documented := map[string]bool{}
+	for _, v := range strings.Split(doc, "|") {
+		documented[strings.Trim(v, " #\n")] = true
+	}
+
+	lost := job.Attempt{Outcome: job.OutcomePreempted}
+	recs := []job.Record{
+		{ID: "all-lost", Outcome: job.OutcomeLost, Attempts: []job.Attempt{lost, lost, lost}},
+		{ID: "retried-pass", Outcome: job.OutcomePass, Attempts: []job.Attempt{lost, {Outcome: job.OutcomePass}}},
+		{ID: "retried-fail", Outcome: job.OutcomeFail, Attempts: []job.Attempt{lost, {Outcome: job.OutcomeFail}}},
+		{ID: "no-capacity", Outcome: job.OutcomeNotRun, Reason: job.ReasonNoCapacity, Attempts: []job.Attempt{lost}},
+		{ID: "no-time", Outcome: job.OutcomeNotRun, Reason: "deadline", Attempts: []job.Attempt{lost}},
+		{ID: "setup-failed", Outcome: job.OutcomeNotRun, Reason: job.ReasonSetupsFailed + "x", Attempts: []job.Attempt{lost}},
+		{ID: "rejected", Outcome: job.OutcomeNotRun, Reason: job.ReasonRejected + "x", Attempts: []job.Attempt{lost}},
+	}
+	for _, l := range preemptLines("run", "lane", recs) {
+		if o := l[strings.LastIndex(l, "outcome=")+len("outcome="):]; !documented[o] {
+			t.Errorf("outcome %q isn't in the spot-vms vocabulary: %s", o, l)
+		}
+	}
+}
+
 func (h *harness) runRecords(m map[string]job.Record) []job.Record {
 	var out []job.Record
 	for _, r := range m {
@@ -70,5 +101,19 @@ func TestOutputsFiles(t *testing.T) {
 		if !exists(filepath.Join(h.cfg.Artifacts, f)) {
 			t.Errorf("no %s", f)
 		}
+	}
+}
+
+// A broken setup script must not read as a capacity shortage to log mining.
+func TestSetupGiveUpIsNotNoCapacity(t *testing.T) {
+	if o := notRunOutcome(job.ReasonSetupsFailed + "the first 6 VM setups all failed"); o != "setup-failed" {
+		t.Errorf("outcome %q, want setup-failed", o)
+	}
+}
+
+// Nor must a create GCE refused for a bad image or service account.
+func TestRejectedCreateIsNotNoCapacity(t *testing.T) {
+	if o := notRunOutcome(job.ReasonRejected + "invalid image"); o != "rejected" {
+		t.Errorf("outcome %q, want rejected", o)
 	}
 }

@@ -334,7 +334,7 @@ func (g *GCE) deleteByName(ctx context.Context, region string, names []string) e
 	return g.Delete(ctx, vms...)
 }
 
-// errPartialList means a listing is missing the zones GCE couldn't reach; the
+// ErrPartialList means a listing is missing the zones GCE couldn't reach; the
 // VMs it did list are still returned.
 var ErrPartialList = errors.New("listing incomplete: zones unreachable")
 
@@ -453,7 +453,13 @@ func (g *GCE) Get(ctx context.Context, vm VM) (State, error) {
 // ListPool matches the whole name so that neither "fv-10-1" nor another
 // lane's "fv-1-bpf-1" counts as one of prefix "fv-1"'s VMs.
 func (g *GCE) ListPool(ctx context.Context, prefix string) ([]VM, error) {
-	return g.list(ctx, fmt.Sprintf(`name eq "%s-[0-9]+"`, regexp.QuoteMeta(prefix)))
+	var vms []VM
+	err := retryGCE(ctx, func() error {
+		var err error
+		vms, err = g.list(ctx, fmt.Sprintf(`name eq "%s-[0-9]+"`, regexp.QuoteMeta(prefix)))
+		return err
+	})
+	return vms, err
 }
 
 func (g *GCE) SerialOutput(ctx context.Context, vm VM) ([]byte, error) {

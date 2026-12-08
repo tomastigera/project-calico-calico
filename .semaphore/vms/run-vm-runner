@@ -15,11 +15,10 @@
 
 # run-vm-runner <vm prefix>
 #
-# Runs a lane on hack/cmd/vm-runner's reused VM pool: a drop-in for
-# run-tests-on-vms, reading the same env and leaving the same artifacts and
-# memo entries, so the epilogue can't tell which ran.  VM_POOL_SIZE sets the
-# pool; COMPONENT picks felix's FV batches, node's kind test or the BPF
-# kernel matrix's BPF_KERNEL_JOBS.
+# Runs a lane on a reused VM pool.  It reads the same env, and leaves the same
+# artifacts and memo entries, as the one-VM-per-batch runner, so the epilogue
+# can't tell which ran.  VM_POOL_SIZE sets the pool; COMPONENT picks felix's
+# FV batches, node's kind test or the BPF kernel matrix's BPF_KERNEL_JOBS.
 
 set -eo pipefail
 
@@ -76,7 +75,7 @@ case "${COMPONENT:-felix}" in
     all_batches=(k8s-test)
     cat >"$jobs_file" <<EOF
 [{"id": "k8s-test", "timeoutMinutes": 110, "outputs": ["$calico_dir/artifacts"],
-  "command": ["bash", "-c", "make --directory=$calico_dir/node k8s-test; rc=\$?; COMPONENT=node $calico_dir/.semaphore/collect-artifacts; exit \$rc"]}]
+  "command": ["bash", "-c", "collect() { COMPONENT=node $calico_dir/.semaphore/collect-artifacts; }; trap 'collect; exit 143' TERM; make --directory=$calico_dir/node k8s-test; rc=\$?; trap - TERM; collect; exit \$rc"]}]
 EOF
     hooks=(--setup "$my_dir/configure-test-vm" --snapshot "$my_dir/snapshot-test-vm")
     ;;

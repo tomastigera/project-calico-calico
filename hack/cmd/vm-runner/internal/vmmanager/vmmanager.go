@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package vmmanager keeps a lane's pool of VMs: it creates them, sets them up,
-// hands them to requests, cleans them for reuse and deletes them.
+// Package vmmanager sizes a lane's pool of VMs to the demand it is given: it
+// creates them, sets them up, lends idle ones out, cleans them for reuse and
+// deletes them.  Which job runs on which VM is the caller's choice.
 package vmmanager
 
 import (
@@ -55,7 +56,9 @@ type Config struct {
 // SetDefaults fills in the settings left zero.
 func (c *Config) SetDefaults() {
 	if c.TotalCap == 0 {
-		c.TotalCap = c.VMs
+		// One over the pool, so a VM held while its console is captured again,
+		// or a retry that needs on demand, doesn't wait for a pool VM to free.
+		c.TotalCap = c.VMs + 1
 	}
 	if c.OnDemandCap == 0 {
 		c.OnDemandCap = c.TotalCap
@@ -74,21 +77,8 @@ type Hooks interface {
 	Clean(ctx context.Context, vm cloud.VM, logPath string) error
 }
 
-// Spec is what a request needs of a VM.
-type Spec struct {
-	// Key names the requester across its requests, so a job's retries keep
-	// what its earlier requests learned: types that can't be had, a create
-	// still under way, a create back-off.
-	Key string
-	// Types, in order of preference, restricts the VM; empty takes any type
-	// the profile allows.
-	Types []string
-	// First serves this request ahead of every pending one.
-	First bool
-}
-
-// Lease is a VM handed to a request.  Release gives it back once the job's
-// outcome is known, and Done once nothing more runs on it.
+// Lease is a VM lent to a job.  Release gives it back once the job's outcome
+// is known, and Done once nothing more runs on it.
 type Lease struct {
 	VM   cloud.VM
 	v    *vmState
@@ -106,24 +96,14 @@ func (l Lease) Context() context.Context {
 	return l.v.ctx
 }
 
-// Request is a pending ask for a VM.
-type Request struct {
-	m        *VMManager
-	key      string
-	types    []string
-	onDemand bool
-	cb       func(Lease)
-	// gone is set once the request is served or cancelled.
-	gone bool
-}
-
-// keyState is what a requester's earlier requests learned.
-type keyState struct {
-	// createPending is set while a create for this requester alone runs;
-	// typesFailed once one has found none of its types anywhere.
-	createPending    bool
-	typesFailed      bool
+// needState is what creates for one need have learned.
+type needState struct {
+	// pending is how many VMs its creates in flight may still bring.
+	pending          int
 	retryCreateAfter time.Time
+	// typesUnavailable is set once a create found none of its types as spot
+	// or on demand; jobs then take any type.
+	typesUnavailable bool
 }
 
 type vmPhase int
@@ -137,10 +117,9 @@ const (
 )
 
 type vmState struct {
-	vm    cloud.VM
-	phase vmPhase
-	// forKey is the requester this VM was created for, if any.
-	forKey string
+	vm      cloud.VM
+	phase   vmPhase
+	madeFor Need
 	// cancel abandons the VM's setup or clean.
 	cancel context.CancelFunc
 	ctx    context.Context
@@ -149,11 +128,9 @@ type vmState struct {
 }
 
 type createRequest struct {
-	count        int
-	onDemandOnly bool
-	types        []string
-	odAllowance  int
-	forKey       string
+	need        Need
+	count       int
+	odAllowance int
 }
 
 // VMManager owns the pool.  Its methods run on the loop goroutine only;
@@ -174,32 +151,32 @@ type VMManager struct {
 	// delete goroutines write.
 	deleting sync.Map
 
-	pending []*Request
-	keys    map[string]*keyState
-	vms     map[string]*vmState
+	needs map[string]*needState
+	vms   map[string]*vmState
 	// setupFailsInARow counts failed setups since the last that worked.
 	setupFailsInARow int
 	setupEverOK      bool
 	firstSetupFailAt time.Time
-	pendingTotal     int
-	pendingForKeys   int
-	pendingOnDemand  int
-	creating         int
-	target           int
-	failsSinceShrink int
-	createBlockedTil time.Time
-	capacityFailed   bool
-	createRejected   error
-	createdAny       bool
-	stopping         bool
+	// failsSinceShrink counts failed setups since the last that worked or the
+	// last time the target shrank.
+	failsSinceShrink  int
+	setupBackOffUntil time.Time
+	pendingTotal      int
+	pendingOnDemand   int
+	creating          int
+	target            int
+	capacityFailed    bool
+	createRejected    error
+	createdAny        bool
+	stopping          bool
 }
 
-// New makes an empty pool; Start runs before the first request.
+// New makes an empty pool; Start runs before the first Step.
 func New(cfg Config, c cloud.Cloud, h Hooks, layout job.Layout, l *loop.Loop, log *log.Logger) *VMManager {
 	cfg.SetDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	return &VMManager{cfg: cfg, cloud: c, hooks: h, layout: layout, loop: l, log: log, ctx: ctx, cancel: cancel,
-		keys: map[string]*keyState{}, vms: map[string]*vmState{}, target: cfg.VMs}
+		needs: map[string]*needState{}, vms: map[string]*vmState{}, target: max(1, cfg.VMs)}
 }
 
 // Start deletes the VMs an earlier attempt of the step left under the prefix,
@@ -243,38 +220,33 @@ func (m *VMManager) Start(ctx context.Context) error {
 	return nil
 }
 
-// GetBestEffortVM asks for a VM, spot first, falling back to on demand within
-// the on-demand cap.  cb gets the VM, from inside a later Step.
-func (m *VMManager) GetBestEffortVM(s Spec, cb func(Lease)) *Request {
-	return m.request(s, false, cb)
+// IdleVMs lists the VMs ready for a job, in name order.
+func (m *VMManager) IdleVMs() []IdleVM {
+	var out []IdleVM
+	for _, v := range m.sortedVMs() {
+		if v.phase == phaseIdle {
+			out = append(out, IdleVM{VM: v.vm, MadeFor: v.madeFor})
+		}
+	}
+	return out
 }
 
-// GetOnDemandVM asks for an on-demand VM, which waits for room under the
-// on-demand cap.
-func (m *VMManager) GetOnDemandVM(s Spec, cb func(Lease)) *Request {
-	return m.request(s, true, cb)
+// Take lends an idle VM out.
+func (m *VMManager) Take(name string) Lease {
+	v := m.vms[name]
+	if v == nil || v.phase != phaseIdle {
+		panic("vmmanager: VM " + name + " taken while not idle")
+	}
+	v.phase = phaseBusy
+	v.released = false
+	return Lease{VM: v.vm, v: v, done: make(chan struct{})}
 }
 
-func (m *VMManager) request(s Spec, onDemand bool, cb func(Lease)) *Request {
-	r := &Request{m: m, key: s.Key, types: slices.Clone(s.Types), onDemand: onDemand, cb: cb}
-	if m.keys[s.Key] == nil {
-		m.keys[s.Key] = &keyState{}
-	}
-	if s.First {
-		m.pending = append([]*Request{r}, m.pending...)
-	} else {
-		m.pending = append(m.pending, r)
-	}
-	return r
-}
-
-// Cancel withdraws the request; its callback never fires after this.
-func (r *Request) Cancel() {
-	if r.gone {
-		return
-	}
-	r.gone = true
-	r.m.pending = slices.DeleteFunc(r.m.pending, func(q *Request) bool { return q == r })
+// TypesUnavailable says no VM of n's types can be had; its jobs should take
+// any type.
+func (m *VMManager) TypesUnavailable(n Need) bool {
+	ns := m.needs[n.Key()]
+	return ns != nil && ns.typesUnavailable
 }
 
 // Release hands a leased VM back as soon as its job's outcome is known, so it
@@ -292,7 +264,7 @@ func (m *VMManager) Release(l Lease, retire bool) {
 		v.phase = phaseRetiring
 		m.loop.Go(func() {
 			<-l.done
-			m.loop.Post(func() { m.exit(v.vm.Name) })
+			m.loop.Post(func() { m.forgetAndDeleteVM(v.vm.Name) })
 		})
 		return
 	}
@@ -301,7 +273,7 @@ func (m *VMManager) Release(l Lease, retire bool) {
 		<-l.done
 		ctx := v.ctx
 		if ctx.Err() != nil {
-			m.loop.Post(func() { m.exit(v.vm.Name) })
+			m.loop.Post(func() { m.forgetAndDeleteVM(v.vm.Name) })
 			return
 		}
 		err := m.hooks.Clean(ctx, v.vm, m.layout.CleanLogPath(v.vm.Name))
@@ -314,12 +286,20 @@ func (m *VMManager) Release(l Lease, retire bool) {
 				v.phase = phaseIdle
 				return
 			}
-			m.exit(v.vm.Name)
+			m.forgetAndDeleteVM(v.vm.Name)
 		})
 	})
 }
 
-// Rejected is why no request can be served: GCE refused every create, or the
+// SetupsFailedError is why the pool gave up when no VM ever set up: the
+// fault is the setup script's or the image's, not GCE's.
+type SetupsFailedError struct{ N int }
+
+func (e *SetupsFailedError) Error() string {
+	return fmt.Sprintf("the first %d VM setups all failed; see the setup logs", e.N)
+}
+
+// Rejected is why no job can be served: GCE refused every create, or the
 // first setups all failed, and no VM or create is left that might serve one.
 func (m *VMManager) Rejected() error {
 	if m.createRejected != nil && len(m.vms) == 0 && m.creating == 0 {
@@ -328,14 +308,13 @@ func (m *VMManager) Rejected() error {
 	return nil
 }
 
-// ShortOfCapacity says the pool has no VM and the last general create came
-// up short.
+// ShortOfCapacity says the pool has no VM and the last create came up short.
 func (m *VMManager) ShortOfCapacity() bool {
 	return len(m.vms) == 0 && m.capacityFailed
 }
 
-// Idle says no VM is in any phase and no create is in flight.
-func (m *VMManager) Idle() bool {
+// Drained says no VM is in any phase and no create is in flight.
+func (m *VMManager) Drained() bool {
 	return m.creating == 0 && len(m.vms) == 0
 }
 
@@ -346,48 +325,45 @@ func (m *VMManager) Shutdown() {
 	m.cancel()
 }
 
-// Step assigns idle VMs to requests, provisions what the requests still need
-// and retires what nothing needs.  It runs after every posted closure, so a
-// decision never waits for a tick.
-func (m *VMManager) Step() {
-	m.serve()
-	if !m.stopping && m.createRejected == nil {
-		m.provision()
+// Step retires givenUp and every other idle VM the caller didn't take (but
+// one warm spare), then creates for the demand: one need per waiting job, in
+// queue order.  The caller has already taken every idle VM it can use.
+func (m *VMManager) Step(demand []Need, givenUp []string) {
+	for _, name := range givenUp {
+		v := m.vms[name]
+		if v == nil || v.phase != phaseIdle {
+			panic("vmmanager: VM " + name + " given up while not idle")
+		}
+		m.retireIdleVM(v)
 	}
-	m.retireIdle()
+	m.retireUnneededVMs(len(demand) > 0)
+	if !m.stopping {
+		m.createFor(demand)
+	}
 }
 
-// serve hands idle VMs to pending requests, in their order.
-func (m *VMManager) serve() {
-	blocked := m.blockedByCap()
-	for _, v := range m.sortedVMs() {
-		// Once stopping, no request may be served.
-		if v.phase != phaseIdle || m.stopping {
-			continue
-		}
-		order := m.pending
-		if r := m.reservedFor(v); r != nil {
-			// Its requester paid for it; a blocked request waits for the next free VM.
-			order = append([]*Request{r}, m.pending...)
-		} else if i := slices.IndexFunc(blocked, func(r *Request) bool { return m.eligible(r, v.vm) }); i >= 0 {
-			order = append([]*Request{blocked[i]}, order...)
-			blocked = slices.Delete(blocked, i, i+1)
-		} else if len(blocked) > 0 {
-			// Handing this VM on would keep the pool at the cap for good.
-			blocked = blocked[1:]
-			continue
-		}
-		for _, r := range order {
-			if r.gone || !m.eligible(r, v.vm) {
-				continue
+// retireUnneededVMs keeps one idle VM while a job runs, so a late retry
+// doesn't pay a cold boot.
+func (m *VMManager) retireUnneededVMs(demanded bool) {
+	busy := m.anyBusy()
+	if !busy && !demanded {
+		for _, v := range m.vms {
+			if v.phase == phasePreparing {
+				v.phase = phaseRetiring
+				v.cancel()
 			}
-			m.pending = slices.DeleteFunc(m.pending, func(q *Request) bool { return q == r })
-			r.gone = true
-			v.phase = phaseBusy
-			v.released = false
-			r.cb(Lease{VM: v.vm, v: v, done: make(chan struct{})})
-			break
 		}
+	}
+	keptSpare := m.stopping || !busy
+	for _, v := range m.sortedVMs() {
+		if v.phase != phaseIdle {
+			continue
+		}
+		if !keptSpare {
+			keptSpare = true
+			continue
+		}
+		m.retireIdleVM(v)
 	}
 }
 
@@ -399,17 +375,6 @@ func (m *VMManager) now() time.Time {
 	return m.cfg.Now()
 }
 
-// eligible says whether vm may serve r now.
-func (m *VMManager) eligible(r *Request, vm cloud.VM) bool {
-	if r.onDemand && vm.Model != cloud.Standard {
-		return false
-	}
-	if len(r.types) > 0 && !m.keys[r.key].typesFailed && !slices.Contains(r.types, vm.Type) {
-		return false
-	}
-	return true
-}
-
 func (m *VMManager) sortedVMs() []*vmState {
 	vs := make([]*vmState, 0, len(m.vms))
 	for _, v := range m.vms {
@@ -419,37 +384,30 @@ func (m *VMManager) sortedVMs() []*vmState {
 	return vs
 }
 
-func (m *VMManager) counts() (live, liveOnDemand, idleOrBooting int) {
+// poolCounts sizes the pool for the caps and the target.  A retiring VM still
+// exists, and may for minutes while its console is captured again, so the caps
+// count it; the target doesn't, so it is replaced meanwhile.
+type poolCounts struct {
+	live                   int
+	capped, cappedOnDemand int
+}
+
+func (m *VMManager) counts() poolCounts {
+	var c poolCounts
 	for _, v := range m.vms {
-		if v.phase == phaseRetiring {
-			continue
-		}
-		live++
+		c.capped++
 		if v.vm.Model == cloud.Standard {
-			liveOnDemand++
+			c.cappedOnDemand++
 		}
-		if (v.phase == phaseIdle || v.phase == phasePreparing) && m.reservedFor(v) == nil {
-			idleOrBooting++
+		if v.phase != phaseRetiring {
+			c.live++
 		}
 	}
-	return
+	return c
 }
 
-// reservedFor is the pending request v was created for, if it can run on v.
-func (m *VMManager) reservedFor(v *vmState) *Request {
-	if v.forKey == "" {
-		return nil
-	}
-	for _, r := range m.pending {
-		if r.key == v.forKey && m.eligible(r, v.vm) {
-			return r
-		}
-	}
-	return nil
-}
-
-// onDemandCap is the cap on live on-demand VMs; STANDARD applies only the
-// total cap.
+// onDemandCap is the cap on on-demand VMs; STANDARD applies only the total
+// cap.
 func (m *VMManager) onDemandCap() int {
 	if !m.cfg.Profile.SpotEnabled() {
 		return m.cfg.TotalCap
@@ -457,121 +415,20 @@ func (m *VMManager) onDemandCap() int {
 	return m.cfg.OnDemandCap
 }
 
-// covered reports whether a live VM that is idle or booting could serve r.
-func (m *VMManager) covered(r *Request, taken map[string]bool) bool {
-	for _, v := range m.sortedVMs() {
-		if taken[v.vm.Name] || (v.phase != phaseIdle && v.phase != phasePreparing) {
-			continue
-		}
-		if m.eligible(r, v.vm) {
-			taken[v.vm.Name] = true
-			return true
-		}
+func (m *VMManager) need(n Need) *needState {
+	k := n.Key()
+	if m.needs[k] == nil {
+		m.needs[k] = &needState{}
 	}
-	return false
-}
-
-// blockedByCap lists the pending requests that need their own create and get
-// none only because the pool is at its total cap.
-func (m *VMManager) blockedByCap() []*Request {
-	if m.stopping || m.createRejected != nil {
-		return nil
-	}
-	live, liveOD, _ := m.counts()
-	if live+m.pendingTotal < m.cfg.TotalCap {
-		return nil
-	}
-	var out []*Request
-	taken := map[string]bool{}
-	for _, r := range m.pending {
-		if m.wantsOwnCreate(r, taken) && (!r.onDemand || liveOD+m.pendingOnDemand < m.onDemandCap()) {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-// wantsOwnCreate is true for a request that needs an on-demand VM or
-// particular types, has no create under way, and no live VM could serve.
-func (m *VMManager) wantsOwnCreate(r *Request, taken map[string]bool) bool {
-	ks := m.keys[r.key]
-	special := r.onDemand || (len(r.types) > 0 && !ks.typesFailed)
-	return special && !ks.createPending && !m.now().Before(ks.retryCreateAfter) && !m.covered(r, taken)
-}
-
-func (m *VMManager) provision() {
-	now := m.now()
-	m.createForRequests()
-	m.topUp(now)
-}
-
-// createForRequests starts a create for each request that needs a VM of its
-// own: on demand, or of particular types.
-func (m *VMManager) createForRequests() {
-	live, liveOD, _ := m.counts()
-	taken := map[string]bool{}
-
-	for _, r := range m.pending {
-		if !m.wantsOwnCreate(r, taken) {
-			continue
-		}
-		if r.onDemand && liveOD+m.pendingOnDemand >= m.onDemandCap() {
-			continue // Waits for an on-demand VM to free up.
-		}
-		if live+m.pendingTotal >= m.cfg.TotalCap {
-			if !m.retireOneIdle(func(vm cloud.VM) bool { return !m.eligible(r, vm) }) {
-				continue
-			}
-			live--
-		}
-		ks := m.keys[r.key]
-		req := createRequest{count: 1, onDemandOnly: r.onDemand, forKey: r.key}
-		if len(r.types) > 0 && !ks.typesFailed {
-			req.types = r.types
-		}
-		if r.onDemand || !m.cfg.Profile.SpotEnabled() {
-			req.odAllowance = 1
-		} else {
-			req.odAllowance = min(1, max(0, m.onDemandCap()-liveOD-m.pendingOnDemand))
-		}
-		ks.createPending = true
-		m.startCreate(req)
-	}
-}
-
-// topUp grows the pool toward its target for the requests any VM can serve.
-func (m *VMManager) topUp(now time.Time) {
-	live, liveOD, idleOrBooting := m.counts()
-	if now.Before(m.createBlockedTil) {
-		return
-	}
-	if live == 0 && m.pendingTotal == 0 && m.target == 0 && len(m.pending) > 0 {
-		m.target = 1 // An empty pool still retries.
-	}
-	want := 0
-	for _, r := range m.pending {
-		if !r.onDemand && (len(r.types) == 0 || m.keys[r.key].typesFailed) {
-			want++
-		}
-	}
-	want -= idleOrBooting + m.pendingTotal - m.pendingForKeys
-	room := min(m.target, m.cfg.TotalCap) - live - m.pendingTotal
-	n := min(want, room)
-	if n <= 0 {
-		return
-	}
-	od := max(0, min(n, m.onDemandCap()-liveOD-m.pendingOnDemand))
-	m.startCreate(createRequest{count: n, odAllowance: od})
+	return m.needs[k]
 }
 
 func (m *VMManager) startCreate(req createRequest) {
 	ctx := m.ctx
 	m.creating++
 	m.pendingTotal += req.count
-	if req.forKey != "" {
-		m.pendingForKeys += req.count
-	}
 	m.pendingOnDemand += req.odAllowance
+	m.need(req.need).pending += req.count
 	m.loop.Go(func() {
 		vms, rejected := m.create(ctx, req)
 		m.loop.Post(func() { m.onCreated(req, vms, rejected) })
@@ -583,75 +440,75 @@ func (m *VMManager) startCreate(req createRequest) {
 func (m *VMManager) onCreated(req createRequest, vms []cloud.VM, rejected error) {
 	m.endCreate(req, len(vms) > 0)
 	m.learnFromCreate(req, len(vms), rejected)
-	m.adopt(req.forKey, vms)
+	m.setUpCreatedVMs(req.need, vms)
 }
 
 func (m *VMManager) endCreate(req createRequest, createdAny bool) {
 	m.creating--
 	m.pendingTotal -= req.count
-	if req.forKey != "" {
-		m.pendingForKeys -= req.count
-	}
 	m.pendingOnDemand -= req.odAllowance
+	m.need(req.need).pending -= req.count
 	if createdAny {
 		m.createdAny = true
 	}
 }
 
-// learnFromCreate adjusts later creates to how this one went.
+// learnFromCreate adjusts later creates for req's need to how this one went.
 func (m *VMManager) learnFromCreate(req createRequest, created int, rejected error) {
-	// Once creates have worked, a rejection is no proof they never will; the
-	// general back-off below covers it.
-	if rejected != nil && m.createRejected == nil && req.forKey == "" && !m.createdAny {
+	// Shutdown cancelled it; what it missed proves nothing.
+	if m.stopping {
+		return
+	}
+	// Types can't cause a rejection of an untyped create; and once creates
+	// have worked, a rejection is no proof they never will.
+	if rejected != nil && m.createRejected == nil && len(req.need.Types) == 0 && !m.createdAny {
 		m.logf("GCE rejected every create, not for capacity; creating no more VMs: %v", rejected)
 		m.createRejected = rejected
 	}
-	if req.forKey != "" {
-		ks := m.keys[req.forKey]
-		ks.createPending = false
-		if created == 0 {
-			// Only a walk that could reach on demand proves the types can't be had.
-			triedAll := req.odAllowance > 0 || rejected != nil
-			if len(req.types) > 0 && triedAll {
-				m.logf("No VM of %s could be created for job %s; it will take any VM.", strings.Join(req.types, " or "), req.forKey)
-				ks.typesFailed = true
-			} else {
-				ks.retryCreateAfter = m.now().Add(m.cfg.CreateRetryInterval)
-			}
-		}
-	}
-	if req.forKey == "" {
+	// A short typed or on-demand create says nothing about plain capacity.
+	if req.need.plain() {
 		m.capacityFailed = created < req.count
-		if m.capacityFailed {
-			// Back off general creates; every step of the order came up short.
-			m.createBlockedTil = m.now().Add(m.cfg.CreateRetryInterval)
-		}
 	}
+	if created >= req.count {
+		return
+	}
+	ns := m.need(req.need)
+	// Only a walk that could reach on demand proves the types can't be had.
+	triedAll := req.need.OnDemand || req.odAllowance > 0 || rejected != nil
+	if created == 0 && len(req.need.Types) > 0 && triedAll {
+		m.logf("No VM of %s could be created; its jobs will take any VM.", strings.Join(req.need.Types, " or "))
+		ns.typesUnavailable = true
+		if !req.need.OnDemand && req.odAllowance > 0 {
+			m.need(Need{OnDemand: true, Types: req.need.Types}).typesUnavailable = true
+		}
+		return
+	}
+	// Every step of the order came up short; asking again at once would too.
+	ns.retryCreateAfter = m.now().Add(m.cfg.CreateRetryInterval)
 }
 
-// adopt sets up a create's VMs, or deletes those nothing will use.
-func (m *VMManager) adopt(forKey string, vms []cloud.VM) {
-	warm := m.anyBusy() && !m.anySpare()
+// setUpCreatedVMs sets up a create's VMs; any no job takes is retired once
+// idle.
+func (m *VMManager) setUpCreatedVMs(madeFor Need, vms []cloud.VM) {
 	for _, vm := range vms {
-		if m.stopping || (len(m.pending) == 0 && !warm) {
+		if m.stopping {
 			m.deleteVM(vm)
 			continue
 		}
-		warm = false
 		vctx, cancel := context.WithCancel(m.ctx)
-		v := &vmState{vm: vm, phase: phasePreparing, forKey: forKey, cancel: cancel, ctx: vctx}
+		v := &vmState{vm: vm, phase: phasePreparing, madeFor: madeFor, cancel: cancel, ctx: vctx}
 		m.vms[vm.Name] = v
-		m.loop.Go(func() { m.setup(v) })
+		m.loop.Go(func() { m.setUpVM(v) })
 	}
 }
 
-// setup runs on its own goroutine.
-func (m *VMManager) setup(v *vmState) {
+// setUpVM runs on its own goroutine.
+func (m *VMManager) setUpVM(v *vmState) {
 	ctx, vm := v.ctx, v.vm
 	setupLog := m.layout.SetupLogPath(vm.Name)
 	err := m.hooks.Setup(ctx, vm, setupLog)
 	if ctx.Err() != nil {
-		m.loop.Post(func() { m.exit(vm.Name) })
+		m.loop.Post(func() { m.forgetAndDeleteVM(vm.Name) })
 		return
 	}
 	if err != nil {
@@ -666,7 +523,7 @@ func (m *VMManager) setup(v *vmState) {
 			v.phase = phaseIdle
 			return
 		}
-		m.exit(vm.Name)
+		m.forgetAndDeleteVM(vm.Name)
 	})
 }
 
@@ -678,39 +535,39 @@ func (m *VMManager) onSetup(vm cloud.VM, ok bool) {
 		m.failsSinceShrink = 0
 		m.setupFailsInARow = 0
 		m.setupEverOK = true
+		// A VM that was still setting up when the pool gave up proves it can.
+		m.createRejected = nil
 		// Failures are often passing (preempted while booting, a short outage).
 		if m.target < m.cfg.VMs {
 			m.target++
 		}
 		return
 	}
-	// The general target's shrink below doesn't bound a requester's own creates.
-	if v := m.vms[vm.Name]; v != nil && v.forKey != "" {
-		m.keys[v.forKey].retryCreateAfter = m.now().Add(m.cfg.CreateRetryInterval)
-	}
-	m.failsSinceShrink++
 	if m.setupFailsInARow == 0 {
 		m.firstSetupFailAt = m.now()
 	}
 	m.setupFailsInARow++
-	// Without a pause an always-failing setup would churn VMs until the deadline.
-	if m.setupFailsInARow >= setupFailuresToShrink {
-		m.createBlockedTil = m.now().Add(m.cfg.CreateRetryInterval)
-	}
+	m.failsSinceShrink++
 	if !m.setupEverOK && m.setupFailsInARow >= SetupFailuresToGiveUp && m.createRejected == nil &&
 		m.now().Sub(m.firstSetupFailAt) >= 2*m.cfg.CreateRetryInterval {
-		m.createRejected = fmt.Errorf("the first %d VM setups all failed; see the setup logs", m.setupFailsInARow)
+		m.createRejected = &SetupsFailedError{N: m.setupFailsInARow}
 		m.logf("%v.", m.createRejected)
 	}
-	if m.failsSinceShrink >= setupFailuresToShrink && m.target > 0 {
-		m.target--
+	if m.setupFailsInARow >= setupFailuresToShrink {
+		// Without a pause an always-failing setup would churn VMs until the deadline.
+		m.setupBackOffUntil = m.now().Add(m.cfg.CreateRetryInterval)
+	}
+	if m.failsSinceShrink >= setupFailuresToShrink {
 		m.failsSinceShrink = 0
-		m.logf("Two VM setups in a row failed; the pool's target size is now %d.", m.target)
+		if m.target > 1 {
+			m.target--
+			m.logf("Two VM setups in a row failed; the pool's target size is now %d.", m.target)
+		}
 	}
 }
 
-// exit forgets a VM whose last goroutine is done, and deletes it.
-func (m *VMManager) exit(name string) {
+// forgetAndDeleteVM forgets a VM whose last goroutine is done, and deletes it.
+func (m *VMManager) forgetAndDeleteVM(name string) {
 	v := m.vms[name]
 	if v == nil {
 		return
@@ -720,28 +577,10 @@ func (m *VMManager) exit(name string) {
 	m.deleteVM(v.vm)
 }
 
-// retireOneIdle retires one idle VM that pick accepts, preferring spot.
-func (m *VMManager) retireOneIdle(pick func(cloud.VM) bool) bool {
-	var best *vmState
-	for _, v := range m.sortedVMs() {
-		if v.phase != phaseIdle || m.reservedFor(v) != nil || !pick(v.vm) {
-			continue
-		}
-		if best == nil || (best.vm.Model == cloud.Standard && v.vm.Model == cloud.Spot) {
-			best = v
-		}
-	}
-	if best == nil {
-		return false
-	}
-	m.retire(best)
-	return true
-}
-
-// retire deletes an idle VM; nothing else is running on it.
-func (m *VMManager) retire(v *vmState) {
+// retireIdleVM deletes an idle VM; nothing else is running on it.
+func (m *VMManager) retireIdleVM(v *vmState) {
 	v.phase = phaseRetiring
-	m.exit(v.vm.Name)
+	m.forgetAndDeleteVM(v.vm.Name)
 }
 
 func (m *VMManager) anyBusy() bool {
@@ -751,52 +590,6 @@ func (m *VMManager) anyBusy() bool {
 		}
 	}
 	return false
-}
-
-// anySpare says whether a VM is idle or still setting up.
-func (m *VMManager) anySpare() bool {
-	for _, v := range m.vms {
-		if v.phase == phaseIdle || v.phase == phasePreparing {
-			return true
-		}
-	}
-	return false
-}
-
-// retireIdle deletes idle VMs no pending request can use, keeping one warm
-// while a job still runs so a late retry doesn't pay a cold boot.
-func (m *VMManager) retireIdle() {
-	running := m.anyBusy()
-	if !running && len(m.pending) == 0 {
-		for _, v := range m.vms {
-			if v.phase == phasePreparing {
-				v.phase = phaseRetiring
-				v.cancel()
-			}
-		}
-	}
-	keptWarm := false
-	for _, v := range m.sortedVMs() {
-		if v.phase != phaseIdle {
-			continue
-		}
-		useful := false
-		for _, r := range m.pending {
-			ks := m.keys[r.key]
-			if m.eligible(r, v.vm) || (len(r.types) > 0 && !ks.typesFailed && ks.createPending) {
-				useful = true
-				break
-			}
-		}
-		if useful && !m.stopping {
-			continue
-		}
-		if running && !keptWarm && !m.stopping {
-			keptWarm = true
-			continue
-		}
-		m.retire(v)
-	}
 }
 
 func (m *VMManager) deleteVM(vm cloud.VM) {
@@ -851,7 +644,7 @@ func (m *VMManager) newNames(n int) []string {
 // rejection other than capacity moves on too, since it may be one region's or
 // one type's; only when every step was rejected that way is it returned.
 func (m *VMManager) create(ctx context.Context, req createRequest) ([]cloud.VM, error) {
-	order := cloud.ProvisioningOrder(m.cfg.Profile, m.cfg.Regions, req.types, req.onDemandOnly)
+	order := cloud.ProvisioningOrder(m.cfg.Profile, m.cfg.Regions, req.need.Types, req.need.OnDemand)
 	var got []cloud.VM
 	var rejected error
 	sawCapacity := false

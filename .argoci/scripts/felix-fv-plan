@@ -11,6 +11,7 @@ set -euo pipefail
 .semaphore/vms/test-batch-memo.sh
 .semaphore/vms/test-run-vm-runner.sh
 .semaphore/vms/test-configure-test-vm.sh
+.semaphore/vms/test-vm-snapshot.sh
 felix/.semaphore/test-clean-fv-vm.sh
 
 plan=felix-fv-plan
