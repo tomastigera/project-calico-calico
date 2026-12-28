@@ -22,3 +22,15 @@ hack/bpf-fv-specs/bpf-spec-table-diff.sh /tmp/specs-base /tmp/specs-pr [rename.s
 
 The table diff fails if any spec path (name without the variant descriptor) gains or loses a
 variant, or appears or disappears. Rename maps must not delete lines (`d`).
+
+Narrowing PRs remove runs on purpose. Check that each removed run has a covering run:
+
+```sh
+hack/bpf-fv-specs/bpf-spec-removed.sh /tmp/specs-base /tmp/specs-pr > map.tsv   # fill in column 3
+hack/bpf-fv-specs/bpf-spec-table-diff.sh --coverage map.tsv /tmp/specs-base /tmp/specs-pr
+```
+
+Map lines are `<spec path>\t<removed variant>\t<covering variant>[\t<covering spec path>]`,
+using the path and variant text of `table.tsv`. The check fails if a run was added, a removed
+run has no line, a line names a run that was not removed, or a covering run does not exist.
+`coverage-<pr>.tsv` files are the maps of past narrowing PRs.

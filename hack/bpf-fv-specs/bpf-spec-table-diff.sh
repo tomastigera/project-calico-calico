@@ -1,8 +1,13 @@
 #!/bin/bash
 # Usage: bpf-spec-table-diff.sh <before-dir> <after-dir> [rename.sed]
+#        bpf-spec-table-diff.sh --coverage <map.tsv> <before-dir> <after-dir>
 # Requires every spec path to run in the same set of variants before and after.
+# With --coverage, removed runs are allowed if the map names a covering run.
 set -uo pipefail
 here=$(dirname "$0"); rc=0
+if [ "${1:-}" = --coverage ]; then
+  shift; exec "$here/bpf-spec-coverage.sh" "$@"
+fi
 "$here/bpf-spec-table.sh" "$1" >/dev/null && "$here/bpf-spec-table.sh" "$2" >/dev/null || exit 2
 for mode in iptables nft; do
   b=$(mktemp); a=$(mktemp)
