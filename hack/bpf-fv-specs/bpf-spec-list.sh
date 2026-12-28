@@ -4,7 +4,7 @@
 # BPF+iptables and BPF+nftables FV environments, one full spec name per line.
 set -euo pipefail
 bin=$(realpath "$1"); out=$(realpath -m "$2"); mkdir -p "$out"
-focus='BPF tests \('
+focus="${BPF_SPEC_FOCUS:-BPF tests \(}"
 for mode in iptables nft; do
   nft=""; [ "$mode" = nft ] && nft=Enabled
   ( cd "$(dirname "$bin")" && FV_BATCH=1 FV_NUM_BATCHES=1 FELIX_FV_ENABLE_BPF=true FELIX_FV_NFTABLES=$nft \
